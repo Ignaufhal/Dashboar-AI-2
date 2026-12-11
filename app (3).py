@@ -439,7 +439,8 @@ tingkat_kan = "tinggi" if kan > df_all["kanibalisasi"].quantile(0.75) else \
 st.caption(f"Risiko kanibalisasi: **{kan:.1f}/10 ({tingkat_kan})**. "
            f"Ada {angka(len(mirip))} gerai di data dengan format, biji, dan harga (±Rp2 ribu) serupa; "
            f"rata-rata mereka menjual {angka(mirip['cangkir'].mean()) if len(mirip) else '-'} cangkir/hari "
-           f"dengan margin {angka(mirip['margin'].mean(), 1) if len(mirip) else '-'}%.")
+           f"dengan margin {angka(mirip['margin'].mean(), 1) if len(mirip) else '-'}%. "
+           "Rata-rata kesalahan prediksi volume ±94 cangkir/hari (±21%); lihat bagian 5.")
 
 # ---------- 2. Penilaian per aspek ----------
 judul("2 · Penilaian setiap aspek",
@@ -612,8 +613,104 @@ with c2:
     kartu("Celah harga", f"<p>{'Tidak ada merek besar dengan harga rata-rata dalam ±Rp1.500 dari harga kamu: posisi ini relatif kosong.' if kosong else 'Sudah ada merek besar di sekitar harga kamu: perlu pembeda yang jelas (kualitas, fasilitas, atau layanan).'}</p>",
           POSITIF if kosong else NEGATIF)
 
-st.info("ℹ️ Prediksi berasal dari model regresi (OLS) yang dilatih pada 13.000 gerai di dataset tanpa variabel merek. "
-        "Model volume menjelaskan ±63% variasi; margin dan kanibalisasi hampir sepenuhnya ditentukan format, biji, diskon, "
-        "dan kepadatan pesaing. Dataset tampak diperkaya/disimulasikan, jadi gunakan hasil ini sebagai gambaran arah, "
-        "bukan angka pasti untuk keputusan investasi.")
+# ---------- 5. Keandalan model: AI vs baseline non-AI (notebook bagian 7.3) ----------
+# Hasil 5-fold cross-validation dari notebook bagian 7.3 (random_state = 42, sehingga hasilnya tetap)
+HASIL_CV_NOTEBOOK = pd.DataFrame([
+    ("Baseline: rata-rata keseluruhan", 177.959, 39.977, -0.001),
+    ("Baseline: rata-rata kota x format", 164.370, 35.240, 0.167),
+    ("Baseline: rata-rata format x kelas harga", 112.272, 24.864, 0.581),
+    ("AI: OLS (dipakai di dashboard)", 93.771, 20.696, 0.705),
+    ("AI: Random Forest", 88.120, 19.543, 0.736),
+    ("AI: Gradient Boosting", 86.365, 19.179, 0.748),
+], columns=["model", "MAE", "MAPE (%)", "R2"]).set_index("model")
 
+
+@st.cache_data(show_spinner="Menjalankan 5-fold cross-validation (sekitar 1-2 menit)...")
+def hitung_kapabilitas(data):
+    """Sama dengan notebook bagian 7.3: baseline non-AI vs model AI, 5-fold cross-validation."""
+    from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+    from sklearn.model_selection import KFold
+
+    def r2_(a_, p_):
+        return 1 - ((a_ - p_) ** 2).sum() / ((a_ - a_.mean()) ** 2).sum()
+
+    def rata_kelompok(a_, b_, kunci_):
+        g = a_.groupby(kunci_, observed=True)["cangkir"].mean()
+        p_ = pd.MultiIndex.from_frame(b_[kunci_]).map(g).to_numpy(dtype=float)
+        return np.where(np.isnan(p_), a_["cangkir"].mean(), p_)
+
+    fitur_kat = ["format", "segmen", "metode_pesan", "fasilitas", "biji", "kota"]
+    X_ml = pd.get_dummies(data[["harga_ribu", "diskon", "pesaing"] + fitur_kat], columns=fitur_kat).astype(float)
+    y_ml = data["cangkir"].values
+    kelas_harga = [0, 14, 18, 22, 26, 99]
+    baris = []
+    for tr, te in KFold(5, shuffle=True, random_state=42).split(data):
+        a_, b_ = data.iloc[tr].copy(), data.iloc[te].copy()
+        a_["kelas_harga"], b_["kelas_harga"] = pd.cut(a_["harga_ribu"], kelas_harga), pd.cut(b_["harga_ribu"], kelas_harga)
+        m_cv = smf.ols(f"log_cangkir ~ {FORMULA_X}", data=a_).fit()
+        pred = {
+            "Baseline: rata-rata keseluruhan": np.full(len(b_), a_["cangkir"].mean()),
+            "Baseline: rata-rata kota x format": rata_kelompok(a_, b_, ["kota", "format"]),
+            "Baseline: rata-rata format x kelas harga": rata_kelompok(a_, b_, ["format", "kelas_harga"]),
+            "AI: OLS (dipakai di dashboard)": np.exp(m_cv.predict(b_)) * np.mean(np.exp(m_cv.resid)),
+            "AI: Random Forest": RandomForestRegressor(n_estimators=200, min_samples_leaf=5, n_jobs=-1, random_state=42)
+            .fit(X_ml.iloc[tr], y_ml[tr]).predict(X_ml.iloc[te]),
+            "AI: Gradient Boosting": HistGradientBoostingRegressor(random_state=42)
+            .fit(X_ml.iloc[tr], y_ml[tr]).predict(X_ml.iloc[te]),
+        }
+        aktual = b_["cangkir"].values
+        for nama, p_ in pred.items():
+            baris.append({"model": nama, "MAE": np.mean(np.abs(aktual - p_)),
+                          "MAPE (%)": np.mean(np.abs(aktual - p_) / aktual) * 100, "R2": r2_(aktual, p_)})
+    return pd.DataFrame(baris).groupby("model", sort=False).mean()
+
+
+judul("5 · Seberapa andal prediksi ini? Model AI vs baseline non-AI",
+      "Akurasi prediksi volume (cangkir/hari) diuji dengan 5-fold cross-validation: model dilatih pada 80% gerai "
+      "dan diuji pada 20% gerai lain, diulang 5 kali. Baseline non-AI = aturan praktis memakai rata-rata gerai sejenis.")
+if "kapabilitas_live" not in st.session_state:
+    st.session_state["kapabilitas_live"] = None
+kap = st.session_state["kapabilitas_live"] if st.session_state["kapabilitas_live"] is not None else HASIL_CV_NOTEBOOK
+
+mae_ols = kap.loc["AI: OLS (dipakai di dashboard)", "MAE"]
+mae_kf = kap.loc["Baseline: rata-rata kota x format", "MAE"]
+mae_gb = kap.loc["AI: Gradient Boosting", "MAE"]
+kol = st.columns(4)
+kpi(kol[0], "Kesalahan model (MAE)", f"±{mae_ols:.0f} cangkir", f"MAPE {kap.loc['AI: OLS (dipakai di dashboard)', 'MAPE (%)']:.0f}% per hari")
+kpi(kol[1], "R² model", f"{kap.loc['AI: OLS (dipakai di dashboard)', 'R2']:.2f}", "variasi volume yang dijelaskan")
+kpi(kol[2], "Lebih akurat dari aturan praktis", f"{(1 - mae_ols / mae_kf) * 100:.0f}%", "vs rata-rata kota × format")
+kpi(kol[3], "Selisih dengan model non-linear", f"{(1 - mae_gb / mae_ols) * 100:.0f}%", "Gradient Boosting vs OLS")
+st.write("")
+
+c1, c2 = st.columns([1.5, 1], gap="large")
+with c1:
+    urut = kap["MAE"].iloc[::-1]
+    fig = go.Figure(go.Bar(
+        x=urut.values, y=urut.index, orientation="h",
+        marker_color=[PALET[1] if n == "AI: OLS (dipakai di dashboard)" else PALET[0] if n.startswith("AI") else NETRAL
+                      for n in urut.index],
+        text=[f"{v:.0f}" for v in urut.values], textposition="outside"))
+    fig.update_layout(title="Rata-rata kesalahan prediksi (MAE, cangkir/hari) · makin kecil makin baik",
+                      xaxis_range=[0, urut.max() * 1.15])
+    grafik(fig, 380, legend=False)
+with c2:
+    st.write("")
+    kartu("✅ Model memberi nilai tambah",
+          f"<p>Aturan praktis \"lihat rata-rata gerai sejenis di kota yang sama\" meleset sekitar "
+          f"<b>{mae_kf:.0f} cangkir/hari</b>. Model OLS meleset sekitar <span class='angka'>{mae_ols:.0f}</span>, "
+          f"atau <b>{(1 - mae_ols / mae_kf) * 100:.0f}% lebih akurat</b>.</p>", POSITIF)
+    kartu("🔍 Kenapa OLS, bukan model yang lebih rumit?",
+          f"<p>Gradient Boosting hanya {(1 - mae_gb / mae_ols) * 100:.0f}% lebih akurat, tetapi tidak bisa menjelaskan "
+          "alasannya. OLS dipilih karena pengaruh tiap aspek bisa dijelaskan (mis. +Rp1.000 harga ≈ −3,9% volume), "
+          "dan itulah yang dipakai untuk penilaian aspek di bagian 2.</p>", PALET[1])
+with st.expander("📋 Lihat tabel lengkap dan jalankan ulang perhitungan"):
+    st.dataframe(kap.style.format({"MAE": "{:.1f}", "MAPE (%)": "{:.1f}", "R2": "{:.3f}"}), width="stretch")
+    st.caption("Sumber: " + ("perhitungan langsung di dashboard." if st.session_state["kapabilitas_live"] is not None
+                             else "hasil notebook bagian 7.3 (random_state = 42)."))
+    if st.button("🔄 Hitung ulang langsung dari data (sekitar 1-2 menit)"):
+        st.session_state["kapabilitas_live"] = hitung_kapabilitas(df_all)
+        st.rerun()
+
+st.info("ℹ️ Margin dan kanibalisasi diprediksi hampir sempurna (R² ≈ 1,00) karena di dataset keduanya dihitung dari "
+        "format, biji, diskon, dan kepadatan pesaing. Dataset tampak diperkaya/disimulasikan, jadi gunakan hasil ini "
+        "sebagai gambaran arah untuk membandingkan konsep, bukan angka pasti untuk keputusan investasi.")
